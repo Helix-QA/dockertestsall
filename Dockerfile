@@ -6,7 +6,10 @@ ARG GH_HOST=github.com
 ARG OSCRIPT_VER=1.9.4
 
 # 1. Установка графического окружения (Xvfb + XFCE + x11vnc), шрифтов, imagemagick и русской локали
-RUN apt-get update && apt-get install -y --no-install-recommends \
+#    Лицензию MS Core Fonts принимаем заранее, иначе ttf-mscorefonts-installer
+#    в неинтерактивном режиме падает с ошибкой и сборка образа прерывается.
+RUN echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" | debconf-set-selections \
+    && apt-get update && apt-get install -y --no-install-recommends \
     locales \
     tzdata \
     ca-certificates \
@@ -63,12 +66,14 @@ RUN chmod +x /tmp/setup.run \
 # 4. Глобальное отключение поиска аппаратных ключей HASP (UseHwLicenses=0 в UTF-16LE для 1cestart.cfg)
 RUN mkdir -p /root/.1C/1cestart /opt/1cv8/conf /var/1C/licenses \
     && printf "UseHwLicenses=0\r\nAppAutoInstallLastVersion=0\r\n" | iconv -f UTF-8 -t UTF-16LE > /root/.1C/1cestart/1cestart.cfg \
-    && printf "UseHwLicenses=0\n" >> /opt/1cv8/conf/conf.cfg
+    && printf "\nUseHwLicenses=0\n" >> /opt/1cv8/conf/conf.cfg \
+    && printf "DisableUnsafeActionProtection=.*\n" >> /opt/1cv8/conf/conf.cfg
 
 # Путь к исполняемым файлам 1С 8.5
 ENV PATH="/opt/1cv8/x86_64/${ONEC_VERSION}:${PATH}"
 
-# 5. Копируем обработку vanessa-automation.epf
+# 5. Копируем дистрибутив Vanessa Automation (vanessa-automation.epf + features/Libraries)
+#    Источник: dist/vanessa-automation/ (распакованный релиз VA)
 RUN mkdir -p /opt/vanessa
 COPY dist/vanessa-automation/ /opt/vanessa/
 

@@ -1,195 +1,154 @@
-pipeline {
-agent any
-options {
-    disableConcurrentBuilds()
-    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
-    timeout(time: 60, unit: 'MINUTES')
-}
+// =====================================================================
+//  Наборы тестов Vanessa Automation.
+//  Каждый набор = своя папка features/<id> и свой контейнер.
+//  Чтобы добавить новый набор:
+//    1) создайте папку features/<id> и положите туда .feature-файлы;
+//    2) добавьте строку в список SUITES ниже.
+//  id - только латиница/цифры (это имя папки, параметра и контейнера),
+//  title - как набор называется в Jenkins.
+// =====================================================================
+def SUITES = [
+    [id: 'payments',  title: 'Оплаты'],
+    [id: 'clients',   title: 'Клиенты'],
+    [id: 'contracts', title: 'Договоры'],
+]
 
-parameters {
-    booleanParam(
-        name: 'REBUILD_IMAGE',
-        defaultValue: false,
-        description: 'Принудительно пересобрать Docker-образ перед запуском тестов'
+// Образ и имя Windows-хоста с сервером 1С
+def ONEC_IMAGE   = 'local/onec-vanessa:8.5.1.1529'
+def WIN_HOSTNAME = 'DESKTOP-BIF25NH'
+// Папка, где лежит dist/ (платформа 1С и Vanessa Automation). В git её нет,
+// поэтому образ собирается из этой локальной папки, а не из workspace Jenkins.
+def BUILD_CONTEXT = 'D:\\dockertestsall-main'
+// VNC-порты Jenkins-контейнеров: 5911, 5912, ... (5901/5902 заняты батником)
+def VNC_BASE_PORT = 5910
+
+properties([
+    disableConcurrentBuilds(),
+    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10')),
+    parameters(
+        SUITES.collect { s ->
+            booleanParam(name: s.id.toUpperCase(), defaultValue: false,
+                         description: "${s.title} (features/${s.id})")
+        } + [
+            booleanParam(name: 'REBUILD_IMAGE', defaultValue: false,
+                         description: 'Принудительно пересобрать Docker-образ перед запуском тестов')
+        ]
     )
-}
+])
 
-environment {
-    ONEC_IMAGE   = 'local/onec-vanessa:8.5.1.1529'
-    WIN_HOSTNAME = 'DESKTOP-BIF25NH'
-    CONTAINER_1  = "va-job-${env.BUILD_NUMBER}-1"
-    CONTAINER_2  = "va-job-${env.BUILD_NUMBER}-2"
-}
+// Запуск одного набора в своём контейнере
+def runSuite(Map s, int vncPort, String image, String winHost) {
+    def container = "va-job-${env.BUILD_NUMBER}-${s.id}"
+    def ws = env.WORKSPACE
 
-stages {
-    stage('Подготовка окружения') {
-        steps {
-            bat '''
-                @echo off
-                chcp 65001 > nul
-                echo [INFO] Очистка возможных зависших контейнеров...
-                for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-"') do docker rm -f %%i > nul 2>&1
+    def dockerRc = bat(returnStatus: true, script: """
+        @echo off
+        docker run --rm --name ${container} ^
+            --add-host=${winHost}:host-gateway ^
+            --shm-size=1g ^
+            -p ${vncPort}:5900 ^
+            -v "${ws}\\config:/workspace/config:ro" ^
+            -v "${ws}\\features\\${s.id}:/workspace/features:ro" ^
+            -v "${ws}\\build\\${s.id}:/workspace/build" ^
+            -e DISPLAY=:99 ^
+            -e WEBKIT_DISABLE_COMPOSITING_MODE=1 ^
+            -e LIBGL_ALWAYS_SOFTWARE=1 ^
+            ${image} ^
+            vrunner vanessa --settings /workspace/config/vrunner.json
+    """)
 
-                echo [INFO] Пересоздание каталогов сборки...
-                if exist "build" rmdir /s /q "build"
-                for %%t in (test1 test2) do (
-                    mkdir "build\\%%t\\allure"
-                    mkdir "build\\%%t\\results"
-                    mkdir "build\\%%t\\junit"
-                    mkdir "build\\%%t\\out\\jUnint"
-                    mkdir "build\\%%t\\out\\allure\\screenshots"
-                )
-            '''
-        }
+    def logFile = "build/${s.id}/va-execution.log"
+    if (fileExists(logFile)) {
+        echo "=== Лог выполнения: ${s.title} ===\n" + readFile(file: logFile, encoding: 'UTF-8')
+    } else {
+        echo "[WARN] ${s.title}: файл ${logFile} не создан"
     }
 
-    stage('Проверка / Сборка Docker-образа') {
-        steps {
-            script {
-                if (params.REBUILD_IMAGE) {
-                    bat '''
+    // VA пишет код возврата в UTF-8 с BOM: 0 - успех, иначе ошибка
+    def rcFile = "build/${s.id}/return_code.txt"
+    if (!fileExists(rcFile)) {
+        error("${s.title}: файл return_code.txt не создан (код docker run: ${dockerRc})")
+    }
+    def vaRc = readFile(file: rcFile, encoding: 'UTF-8').replace('\uFEFF', '').trim()
+    echo "[INFO] ${s.title}: код возврата Vanessa Automation = ${vaRc}"
+    if (vaRc != '0') {
+        error("${s.title}: есть упавшие сценарии (код ${vaRc})")
+    }
+}
+
+timeout(time: 60, unit: 'MINUTES') {
+    node {
+        // Какие наборы запускать: отмеченные галочками; если не отмечено ни одного - все
+        def selected = SUITES.findAll { s -> params[s.id.toUpperCase()] == true }
+        if (selected.isEmpty()) {
+            echo '[INFO] Наборы не выбраны - запускаются все'
+            selected = SUITES
+        }
+        echo "[INFO] Наборы к запуску: ${selected.collect { it.title }.join(', ')}"
+
+        try {
+            stage('Подготовка окружения') {
+                checkout scm
+                bat '''
+                    @echo off
+                    for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-"') do docker rm -f %%i > nul 2>&1
+                    if exist "build" rmdir /s /q "build"
+                    exit /b 0
+                '''
+                selected.each { s ->
+                    bat """
                         @echo off
-                        chcp 65001 > nul
-                        echo [INFO] Принудительная сборка образа %ONEC_IMAGE%...
-                        docker build -t %ONEC_IMAGE% .
-                    '''
+                        mkdir "build\\${s.id}\\allure"
+                        mkdir "build\\${s.id}\\junit"
+                        mkdir "build\\${s.id}\\out\\allure\\screenshots"
+                    """
+                }
+            }
+
+            stage('Проверка / сборка Docker-образа') {
+                def imageMissing = bat(returnStatus: true,
+                    script: "@docker image inspect ${ONEC_IMAGE} > nul 2>&1") != 0
+                if (params.REBUILD_IMAGE || imageMissing) {
+                    echo "[INFO] Сборка образа ${ONEC_IMAGE} из ${BUILD_CONTEXT}"
+                    bat "docker build -t ${ONEC_IMAGE} -f \"%WORKSPACE%\\Dockerfile\" \"${BUILD_CONTEXT}\""
                 } else {
-                    bat '''
-                        @echo off
-                        chcp 65001 > nul
-                        docker image inspect %ONEC_IMAGE% > nul 2>&1
-                        if %ERRORLEVEL% NEQ 0 (
-                            echo [INFO] Образ %ONEC_IMAGE% не найден локально. Запускаем сборку...
-                            docker build -t %ONEC_IMAGE% .
-                        ) else (
-                            echo [INFO] Образ %ONEC_IMAGE% уже существует, сборка пропущена.
-                        )
-                    '''
+                    echo "[INFO] Образ ${ONEC_IMAGE} уже есть, сборка пропущена"
                 }
             }
-        }
-    }
 
-    stage('Параллельные тесты Vanessa Automation') {
-        parallel {
-            stage('Поток 1: Test 1') {
-                steps {
-                    catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                        bat '''
-                            @echo off
-                            setlocal EnableDelayedExpansion
-                            chcp 65001 > nul
-
-                            docker run --rm --name %CONTAINER_1% ^
-                                --add-host=%WIN_HOSTNAME%:host-gateway ^
-                                -p 5901:5900 ^
-                                -v "%WORKSPACE%\\config:/workspace/config:ro" ^
-                                -v "%WORKSPACE%\\features\\test1:/workspace/features:ro" ^
-                                -v "%WORKSPACE%\\build\\test1:/workspace/build" ^
-                                -e DISPLAY=:99 ^
-                                -e WEBKIT_DISABLE_COMPOSITING_MODE=1 ^
-                                -e LIBGL_ALWAYS_SOFTWARE=1 ^
-                                %ONEC_IMAGE% ^
-                                vrunner vanessa --settings /workspace/config/vrunner.json
-                            set DOCKER_EXIT=%ERRORLEVEL%
-
-                            echo.
-                            echo === Лог выполнения Потока 1 (va-execution.log) ===
-                            if exist "build\\test1\\va-execution.log" (
-                                type "build\\test1\\va-execution.log"
-                            ) else (
-                                echo [WARN] Файл build\\test1\\va-execution.log не создан!
-                            )
-
-                            if exist "build\\test1\\return_code.txt" (
-                                set /p VA_RC=<"build\\test1\\return_code.txt"
-                                set VA_RC=!VA_RC: =!
-                                echo [INFO] Код возврата Vanessa Automation (Test 1): !VA_RC!
-                                if "!VA_RC!" NEQ "0" exit /b !VA_RC!
-                            )
-
-                            exit /b !DOCKER_EXIT!
-                        '''
+            stage('Тесты') {
+                def branches = [:]
+                selected.eachWithIndex { s, i ->
+                    def vncPort = VNC_BASE_PORT + i + 1
+                    branches[s.title] = {
+                        stage(s.title) {
+                            def hasFeatures = bat(returnStatus: true,
+                                script: "@dir /s /b \"features\\${s.id}\\*.feature\" > nul 2>&1") == 0
+                            if (!hasFeatures) {
+                                echo "[WARN] ${s.title}: в features/${s.id} нет .feature-файлов, набор пропущен"
+                                return
+                            }
+                            echo "[INFO] ${s.title}: контейнер va-job-${env.BUILD_NUMBER}-${s.id}, VNC localhost:${vncPort}"
+                            catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                runSuite(s, vncPort, ONEC_IMAGE, WIN_HOSTNAME)
+                            }
+                        }
                     }
                 }
+                parallel branches
             }
+        } finally {
+            bat(returnStatus: true, script: '''
+                @echo off
+                for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-"') do docker rm -f %%i > nul 2>&1
+                exit /b 0
+            ''')
 
-            stage('Поток 2: Test 2') {
-                steps {
-                    catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                        bat '''
-                            @echo off
-                            setlocal EnableDelayedExpansion
-                            chcp 65001 > nul
-
-                            docker run --rm --name %CONTAINER_2% ^
-                                --add-host=%WIN_HOSTNAME%:host-gateway ^
-                                -p 5902:5900 ^
-                                -v "%WORKSPACE%\\config:/workspace/config:ro" ^
-                                -v "%WORKSPACE%\\features\\test2:/workspace/features:ro" ^
-                                -v "%WORKSPACE%\\build\\test2:/workspace/build" ^
-                                -e DISPLAY=:98 ^
-                                -e WEBKIT_DISABLE_COMPOSITING_MODE=1 ^
-                                -e LIBGL_ALWAYS_SOFTWARE=1 ^
-                                %ONEC_IMAGE% ^
-                                vrunner vanessa --settings /workspace/config/vrunner.json
-                            set DOCKER_EXIT=%ERRORLEVEL%
-
-                            echo.
-                            echo === Лог выполнения Потока 2 (va-execution.log) ===
-                            if exist "build\\test2\\va-execution.log" (
-                                type "build\\test2\\va-execution.log"
-                            ) else (
-                                echo [WARN] Файл build\\test2\\va-execution.log не создан!
-                            )
-
-                            if exist "build\\test2\\return_code.txt" (
-                                set /p VA_RC=<"build\\test2\\return_code.txt"
-                                set VA_RC=!VA_RC: =!
-                                echo [INFO] Код возврата Vanessa Automation (Test 2): !VA_RC!
-                                if "!VA_RC!" NEQ "0" exit /b !VA_RC!
-                            )
-
-                            exit /b !DOCKER_EXIT!
-                        '''
-                    }
-                }
-            }
+            archiveArtifacts(artifacts: 'build/**/*.log, build/**/return_code.txt',
+                             allowEmptyArchive: true)
+            junit(testResults: 'build/**/junit/*.xml', allowEmptyResults: true)
+            allure(includeProperties: false, jdk: '', reportBuildPolicy: 'ALWAYS',
+                   results: selected.collect { s -> [path: "build/${s.id}/allure"] })
         }
     }
-}
-
-post {
-    always {
-        bat '''
-            @echo off
-            chcp 65001 > nul
-            docker rm -f %CONTAINER_1% %CONTAINER_2% > nul 2>&1
-            exit /b 0
-        '''
-
-        archiveArtifacts(
-            artifacts: 'build/**/*.log, build/**/return_code.txt',
-            allowEmptyArchive: true
-        )
-
-        junit(
-            testResults: 'build/**/junit/*.xml, build/**/out/jUnint/*.xml',
-            allowEmptyResults: true
-        )
-
-        allure([
-            includeProperties: false,
-            jdk: '',
-            properties: [],
-            reportBuildPolicy: 'ALWAYS',
-            results: [
-                [path: 'build/test1/allure'],
-                [path: 'build/test2/allure'],
-                [path: 'build/test1/results'],
-                [path: 'build/test2/results']
-            ]
-        ])
-    }
-}
 }

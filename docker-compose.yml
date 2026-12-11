@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: local/onec-vanessa:8.5.1.1529
     container_name: va-runner-1
+    shm_size: "1gb"
     environment:
       - DISPLAY=:99
       - WEBKIT_DISABLE_COMPOSITING_MODE=1
@@ -22,6 +23,7 @@ services:
   va-test-2:
     image: local/onec-vanessa:8.5.1.1529
     container_name: va-runner-2
+    shm_size: "1gb"
     environment:
       - DISPLAY=:98
       - WEBKIT_DISABLE_COMPOSITING_MODE=1
