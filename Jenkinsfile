@@ -18,7 +18,7 @@ def ONEC_IMAGE   = 'local/onec-vanessa:8.5.1.1529'
 def WIN_HOSTNAME = 'DESKTOP-BIF25NH'
 // Папка, где лежит dist/ (платформа 1С и Vanessa Automation). В git её нет,
 // поэтому образ собирается из этой локальной папки, а не из workspace Jenkins.
-def BUILD_CONTEXT = 'D:\\dockertestsall-main'
+def BUILD_CONTEXT = 'D:\\dockertestsall'
 // VNC-порты Jenkins-контейнеров: 5911, 5912, ... (5901/5902 заняты батником)
 def VNC_BASE_PORT = 5910
 
@@ -106,6 +106,11 @@ timeout(time: 60, unit: 'MINUTES') {
             }
 
             stage('Проверка / сборка Docker-образа') {
+                // Docker Desktop должен быть запущен (он стартует только после входа
+                // пользователя в Windows, а служба Jenkins - сразу при загрузке)
+                if (bat(returnStatus: true, script: '@docker info > nul 2>&1') != 0) {
+                    error('Docker не запущен: запустите Docker Desktop и повторите сборку')
+                }
                 def imageMissing = bat(returnStatus: true,
                     script: "@docker image inspect ${ONEC_IMAGE} > nul 2>&1") != 0
                 if (params.REBUILD_IMAGE || imageMissing) {
