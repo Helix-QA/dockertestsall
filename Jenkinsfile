@@ -97,7 +97,10 @@ timeout(time: 60, unit: 'MINUTES') {
             echo '[INFO] Наборы не выбраны - запускаются все'
             selected = SUITES
         }
-        echo "[INFO] Наборы к запуску: ${selected.collect { it.title }.join(', ')}"
+        def selectedTitles = selected.collect { it.title }.join(', ')
+        echo "[INFO] Наборы к запуску: ${selectedTitles}"
+        // Имя сборки в списке Builds: "#38 Оплаты, Клиенты"
+        currentBuild.displayName = "#${env.BUILD_NUMBER} ${selected.size() == SUITES.size() ? 'Все наборы' : selectedTitles}"
 
         try {
             stage('Подготовка окружения') {
