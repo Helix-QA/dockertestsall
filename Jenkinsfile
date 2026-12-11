@@ -6,6 +6,11 @@
 //    2) добавьте строку в список SUITES ниже.
 //  id - только латиница/цифры (это имя папки, параметра и контейнера),
 //  title - как набор называется в Jenkins.
+//
+//  Сборки можно запускать одновременно: например, запустили "Оплаты",
+//  а пока они идут - отдельной сборкой "Клиенты". Каждая сборка трогает
+//  только свои контейнеры. Один и тот же набор дважды одновременно
+//  не запускается (вторая попытка завершится с понятной ошибкой).
 // =====================================================================
 def SUITES = [
     [id: 'payments',  title: 'Оплаты'],
@@ -19,11 +24,13 @@ def WIN_HOSTNAME = 'DESKTOP-BIF25NH'
 // Папка, где лежит dist/ (платформа 1С и Vanessa Automation). В git её нет,
 // поэтому образ собирается из этой локальной папки, а не из workspace Jenkins.
 def BUILD_CONTEXT = 'D:\\dockertestsall'
-// VNC-порты Jenkins-контейнеров: 5911, 5912, ... (5901/5902 заняты батником)
+// У каждого набора свой постоянный VNC-порт по порядку в SUITES:
+// первый - 5911, второй - 5912 и т.д. (5901/5902 заняты батником)
 def VNC_BASE_PORT = 5910
+def VNC_PORTS = [:]
+SUITES.eachWithIndex { s, i -> VNC_PORTS[s.id] = VNC_BASE_PORT + i + 1 }
 
 properties([
-    disableConcurrentBuilds(),
     buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10')),
     parameters(
         SUITES.collect { s ->
@@ -35,6 +42,12 @@ properties([
         ]
     )
 ])
+
+// Имя запущенного контейнера этого набора из ЛЮБОЙ сборки (или null)
+def findRunningSuiteContainer(String suiteId) {
+    def names = bat(returnStdout: true, script: '@docker ps --format "{{.Names}}"').trim().readLines()
+    return names.collect { it.trim() }.find { it ==~ /va-job-\d+-${suiteId}/ }
+}
 
 // Запуск одного набора в своём контейнере
 def runSuite(Map s, int vncPort, String image, String winHost) {
@@ -89,9 +102,10 @@ timeout(time: 60, unit: 'MINUTES') {
         try {
             stage('Подготовка окружения') {
                 checkout scm
+                // Чистим только свой workspace; чужие контейнеры не трогаем -
+                // в это время могут идти другие сборки
                 bat '''
                     @echo off
-                    for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-"') do docker rm -f %%i > nul 2>&1
                     if exist "build" rmdir /s /q "build"
                     exit /b 0
                 '''
@@ -123,8 +137,8 @@ timeout(time: 60, unit: 'MINUTES') {
 
             stage('Тесты') {
                 def branches = [:]
-                selected.eachWithIndex { s, i ->
-                    def vncPort = VNC_BASE_PORT + i + 1
+                selected.each { s ->
+                    def vncPort = VNC_PORTS[s.id]
                     branches[s.title] = {
                         stage(s.title) {
                             def hasFeatures = bat(returnStatus: true,
@@ -135,6 +149,10 @@ timeout(time: 60, unit: 'MINUTES') {
                             }
                             echo "[INFO] ${s.title}: контейнер va-job-${env.BUILD_NUMBER}-${s.id}, VNC localhost:${vncPort}"
                             catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                def busy = findRunningSuiteContainer(s.id)
+                                if (busy) {
+                                    error("${s.title}: набор уже выполняется в другой сборке (контейнер ${busy}), дождитесь её окончания")
+                                }
                                 runSuite(s, vncPort, ONEC_IMAGE, WIN_HOSTNAME)
                             }
                         }
@@ -143,11 +161,12 @@ timeout(time: 60, unit: 'MINUTES') {
                 parallel branches
             }
         } finally {
-            bat(returnStatus: true, script: '''
+            // Удаляем только контейнеры ЭТОЙ сборки (например, если её прервали)
+            bat(returnStatus: true, script: """
                 @echo off
-                for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-"') do docker rm -f %%i > nul 2>&1
+                for /f "tokens=*" %%i in ('docker ps -aq --filter "name=va-job-${env.BUILD_NUMBER}-"') do docker rm -f %%i > nul 2>&1
                 exit /b 0
-            ''')
+            """)
 
             archiveArtifacts(artifacts: 'build/**/*.log, build/**/return_code.txt',
                              allowEmptyArchive: true)
